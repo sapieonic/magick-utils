@@ -1,3 +1,10 @@
+## [1.4.3](https://github.com/sapieonic/magick-utils/compare/v1.4.2...v1.4.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **auth:** keep the tenant list out of the session cookie so many-tenant users can sign in ([#47](https://github.com/sapieonic/magick-utils/issues/47)) ([93af00b](https://github.com/sapieonic/magick-utils/commit/93af00b128c6202a2b882b5494944682cf7864d6))
+
 ## [1.4.2](https://github.com/sapieonic/magick-utils/compare/v1.4.1...v1.4.2) (2026-11-07)
 
 
