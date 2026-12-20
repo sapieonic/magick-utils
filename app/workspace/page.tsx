@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { Badge, Button, Card, Icon, cx } from "@/components/ui";
 import { Logo } from "@/components/Logo";
 import { WORKSPACES } from "@/lib/data";
-import { backendStatus, fetchMe, listAccounts, postContext, type SessionAccountInfo, type SessionTenantInfo } from "@/lib/api";
+import { backendStatus, listAccounts, listTenants, postContext, type SessionAccountInfo, type SessionTenantInfo } from "@/lib/api";
 import { useApp } from "@/lib/store";
 import type { Workspace } from "@/lib/types";
 
@@ -19,7 +19,7 @@ export default function WorkspacePage() {
   const [showAcctSuggest, setShowAcctSuggest] = useState(false);
   const [backendOn, setBackendOn] = useState(false);
   const [list, setList] = useState<Workspace[]>(WORKSPACES);
-  // Live tenants the user belongs to (from the login payload); empty in mock mode.
+  // Live tenants the user belongs to (read from magick-master); empty in mock mode.
   const [liveTenants, setLiveTenants] = useState<SessionTenantInfo[]>([]);
   // Accounts for the currently selected tenant, fetched on demand (cascade) since
   // the login payload doesn't nest them. Empty ⇒ manual account entry.
@@ -43,10 +43,10 @@ export default function WorkspacePage() {
     backendStatus().then(async (s) => {
       setBackendOn(s.backend);
       if (!s.backend) return;
-      const me = await fetchMe().catch(() => null);
-      if (me?.tenants?.length) {
-        setLiveTenants(me.tenants);
-        setList(me.tenants.map((t) => ({ name: t.name ?? t.id, tenant: t.id, account: "", role: "" })));
+      const tenants = await listTenants();
+      if (tenants.length) {
+        setLiveTenants(tenants);
+        setList(tenants.map((t) => ({ name: t.name ?? t.id, tenant: t.id, account: "", role: "" })));
       } else {
         setLiveTenants([]);
         setList([]);
@@ -127,9 +127,12 @@ export default function WorkspacePage() {
         });
         router.push("/dashboard");
       } catch (err) {
-        const msg = String(err).includes("tenant_not_accessible")
+        const reason = String(err);
+        const msg = reason.includes("tenant_not_accessible")
           ? `You don't have access to ${t}. Pick one of your workspaces below.`
-          : `Couldn't open ${t} / ${a}. Check the IDs and try again.`;
+          : reason.includes("tenant_check_failed")
+            ? `Couldn't confirm your access to ${t} just now. Please try again.`
+            : `Couldn't open ${t} / ${a}. Check the IDs and try again.`;
         setError(msg);
         setLoading(false);
       }

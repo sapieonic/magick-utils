@@ -16,10 +16,9 @@ import { jsonBodyErrorResponse, parseJsonBody } from "@/lib/server/request";
  *  refresh token.
  *
  *  Deliberately NOT `/api/auth/session`: that route runs the full login
- *  exchange, rewrites `tenants` and logs a "login" line. Routing an hourly
- *  refresh through it would fabricate a login event every hour and could drop
- *  the workspace the user is standing in if upstream returned a changed tenant
- *  list mid-session. This route touches the credential fields and nothing else.
+ *  exchange, rewrites the user and logs a "login" line (and stamps one upstream).
+ *  Routing an hourly refresh through it would fabricate a login event every hour.
+ *  This route touches the credential fields and nothing else.
  */
 /** Whether a refreshed token names the same person the session was issued to.
  *
@@ -90,7 +89,7 @@ export const POST = withLogging("auth/refresh", async (req: Request) => {
     return NextResponse.json({ error: "refresh_failed" }, { status: 502 });
   }
 
-  // The session's tenants and workspace selection survive the token swap, which
+  // The session's workspace selection survives the token swap, which
   // is only safe while the new token names the same user — otherwise the cookie
   // would authorize calls as someone else against the previous user's selected
   // tenant/account.
@@ -121,11 +120,11 @@ export const POST = withLogging("auth/refresh", async (req: Request) => {
   try {
     await session.save();
   } catch (err) {
-    // iron-session refuses to write a seal over 4096 bytes, and this cookie
-    // already carries a token, a refresh token and the tenant list. The previous
-    // cookie survives untouched, so a failed write leaves the session exactly as
-    // it was: report it rather than 500-ing a request the user never made, and
-    // let the client's next hand-off try again.
+    // iron-session refuses to write a seal over 4096 bytes. The cookie holds
+    // nothing that grows with the user any more (SESSION_COOKIE_BUDGET_BYTES),
+    // but the previous cookie survives a failed write untouched, so the session
+    // is left exactly as it was: report it rather than 500-ing a request the user
+    // never made, and let the client's next hand-off try again.
     log().warn({ err }, "could not persist the refreshed credential to the session cookie");
     return NextResponse.json({ ok: true, persisted: false });
   }

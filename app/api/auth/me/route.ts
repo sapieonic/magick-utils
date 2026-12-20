@@ -19,10 +19,12 @@ export const GET = withLogging("auth/me", async () => {
     session.destroy();
     return NextResponse.json({ authenticated: false }, { status: 401 });
   }
+  // No tenant list: this is the app shell's guard, run on every page load, and
+  // it answers from the cookie alone. The picker reads tenants live from
+  // `/api/auth/tenants` — they are no longer in the cookie at all.
   return NextResponse.json({
     authenticated: true,
     user: session.user ?? null,
-    tenants: session.tenants ?? [],
     context: session.tenantId && session.accountId ? { tenantId: session.tenantId, accountId: session.accountId } : null,
   });
 });

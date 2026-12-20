@@ -339,7 +339,6 @@ export interface SessionTenantInfo {
   id: string;
   name?: string;
   slug?: string;
-  accounts?: SessionAccountInfo[];
 }
 
 /** Exchange a Firebase ID token for a BFF session. Returns the tenants the user
@@ -363,6 +362,22 @@ export async function postSession(
   }
   const j = await res.json();
   return { tenants: (j.tenants ?? []) as SessionTenantInfo[] };
+}
+
+/** List the tenants the signed-in user belongs to, for the workspace picker.
+ *  Read live by the server (the session cookie does not carry them). Returns []
+ *  when the request fails, so the picker falls back to manual tenant entry; a
+ *  401 bounces to login like every other expired-session response. */
+export async function listTenants(): Promise<SessionTenantInfo[]> {
+  try {
+    const res = await fetch("/api/auth/tenants", { cache: "no-store" });
+    if (handleSessionExpiry(res)) return [];
+    if (!res.ok) return [];
+    const j = await res.json();
+    return (j.tenants ?? []) as SessionTenantInfo[];
+  } catch {
+    return [];
+  }
 }
 
 /** List the accounts available within a tenant, for the cascading workspace
@@ -487,7 +502,7 @@ export interface SessionUserInfo {
   name?: string;
 }
 
-export async function fetchMe(): Promise<{ authenticated: boolean; user?: SessionUserInfo | null; tenants: SessionTenantInfo[]; context: { tenantId: string; accountId: string } | null } | null> {
+export async function fetchMe(): Promise<{ authenticated: boolean; user?: SessionUserInfo | null; context: { tenantId: string; accountId: string } | null } | null> {
   const res = await fetch("/api/auth/me", { cache: "no-store" });
   if (!res.ok) return null;
   return res.json();

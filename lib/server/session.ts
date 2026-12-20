@@ -19,13 +19,6 @@ export interface SessionUser {
   name?: string;
 }
 
-export interface SessionTenant {
-  id: string;
-  name?: string;
-  slug?: string;
-  accounts?: { id: string; slug?: string; name?: string }[];
-}
-
 /** How long a signed-in session lasts, as the iron-session seal's `ttl`.
  *
  *  Deliberately NOT paired with an explicit `cookieOptions.maxAge`. Read
@@ -53,7 +46,8 @@ export interface SessionData {
    *  can answer "is this session still usable" without a round trip. */
   idTokenExp?: number;
   user?: SessionUser;
-  tenants?: SessionTenant[];
+  // NO tenant list, and nothing else that grows with the user. See
+  // `SESSION_COOKIE_BUDGET_BYTES` below before adding a field here.
   // active workspace context
   tenantId?: string;
   accountId?: string;
@@ -73,16 +67,46 @@ export function sessionOptions(): SessionOptions {
   };
 }
 
+/** The most this session's cookie may occupy, enforced by a test that seals a
+ *  deliberately large session (`tests/lib/server/session-cookie-size.test.ts`).
+ *
+ *  The hard ceilings are 4096 bytes — iron-session throws past it, and browsers
+ *  drop larger cookies — and, in front of the app, Nginx's `proxy_buffer_size`,
+ *  which defaults to 4KB and must hold the WHOLE upstream response header block,
+ *  `Set-Cookie` included. A login whose headers overflow that buffer is answered
+ *  with a bare 502 by Nginx while the app logs a successful login, which is about
+ *  as hard to diagnose as a failure gets. This budget leaves ~500 bytes of that
+ *  4KB for every other header.
+ *
+ *  The cookie used to also carry the user's tenant list, so its size grew with
+ *  every workspace they belonged to: at eight tenants it sealed to ~4.3KB and
+ *  that user could not sign in at all. Tenants are now read live
+ *  (`lib/server/tenants.ts`). Anything whose size depends on the user — lists,
+ *  free text, upstream payloads — belongs in a live lookup or in MongoDB, never
+ *  in here. */
+export const SESSION_COOKIE_BUDGET_BYTES = 3584;
+
+/** Fields older builds wrote into the cookie that this one no longer reads.
+ *  Dropped on read so the next save writes a cookie without them; otherwise a
+ *  session issued before the change would keep hauling its tenant list around
+ *  (and keep tripping the size limits) until it expired. */
+const RETIRED_SESSION_FIELDS = ["tenants"] as const;
+
 export async function getSession() {
   const store = await cookies();
-  return getIronSession<SessionData>(store, sessionOptions());
+  const session = await getIronSession<SessionData>(store, sessionOptions());
+  const raw = session as unknown as Record<string, unknown>;
+  for (const field of RETIRED_SESSION_FIELDS) {
+    if (field in raw) delete raw[field];
+  }
+  return session;
 }
 
 type MutableSession = SessionData & { save: () => Promise<void>; destroy: () => void };
 
 /** Write a freshly obtained credential onto a session, caching its expiry.
  *  Does NOT save — the caller decides when, so a login can stamp the token and
- *  the tenant list in one write. */
+ *  the user in one write. */
 export function stampCredential(session: SessionData, idToken: string, refreshToken?: string): void {
   session.idToken = idToken;
   if (refreshToken) session.refreshToken = refreshToken;
@@ -148,8 +172,9 @@ async function ensureFreshIdToken(session: MutableSession): Promise<string | nul
 /** The session's ID token, refreshed if it is near expiry.
  *
  *  For the routes that legitimately act BEFORE a workspace is chosen — the
- *  account picker is the only one — where `getTenantContext()` cannot help
- *  because there is no tenant or account to return yet. Without this, that
+ *  workspace picker's tenant and account lists, and the selection itself —
+ *  where `getTenantContext()` cannot help because there is no tenant or account
+ *  to return yet. Without this, that
  *  screen kept the exact 1-hour cliff the rest of this change removes: a user
  *  who idled an hour, came back to a working dashboard and then clicked "Switch
  *  workspace" was bounced to /login by the account cascade alone.

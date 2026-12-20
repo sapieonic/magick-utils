@@ -7,15 +7,17 @@ vi.mock("@/lib/server/env", () => ({
   isTokenRefreshConfigured: vi.fn(() => true),
 }));
 
-// Only `getSession` is faked: `stampCredential` and `sessionIsLive` are the real
-// implementations, so these tests assert on what the routes actually write to
-// (and read back from) a session rather than on a double that agrees with them.
+// Only `getSession` and `getFreshIdToken` (which reads the cookie store) are
+// faked: `stampCredential` and `sessionIsLive` are the real implementations, so
+// these tests assert on what the routes actually write to (and read back from) a
+// session rather than on a double that agrees with them.
 vi.mock("@/lib/server/session", async () => {
   const actual = await vi.importActual<typeof import("@/lib/server/session")>("@/lib/server/session");
-  return { ...actual, getSession: vi.fn() };
+  return { ...actual, getSession: vi.fn(), getFreshIdToken: vi.fn() };
 });
 
-// magick-client exports authSession + MagickApiError; the session route imports both.
+// magick-client exports authSession/authMe + MagickApiError. The session route
+// uses authSession; the context route reads the user's tenants live via authMe.
 vi.mock("@/lib/server/magick-client", async () => {
   class MagickApiError extends Error {
     status: number;
@@ -25,12 +27,12 @@ vi.mock("@/lib/server/magick-client", async () => {
       this.name = "MagickApiError";
     }
   }
-  return { authSession: vi.fn(), MagickApiError };
+  return { authSession: vi.fn(), authMe: vi.fn(), MagickApiError };
 });
 
 import { isAuthConfigured, isTokenRefreshConfigured } from "@/lib/server/env";
-import { getSession } from "@/lib/server/session";
-import { authSession, MagickApiError } from "@/lib/server/magick-client";
+import { getFreshIdToken, getSession } from "@/lib/server/session";
+import { authMe, authSession, MagickApiError } from "@/lib/server/magick-client";
 
 function req(body?: unknown, opts?: { badJson?: boolean }) {
   return new Request("http://localhost/api/auth", {
@@ -97,10 +99,31 @@ describe("POST /api/auth/session", () => {
     const json = await res.json();
     expect(json.user).toEqual({ id: "u1", email: "a@b.com", name: "Al" });
     expect(json.tenants).toEqual([
-      { id: "t1", name: "T1", slug: "t1", accounts: [] },
-      { id: "t2", name: undefined, slug: undefined, accounts: [] },
+      { id: "t1", name: "T1", slug: "t1" },
+      { id: "t2", name: undefined, slug: undefined },
     ]);
     expect(session.idToken).toBe("good-token");
+    expect(session.save).toHaveBeenCalled();
+  });
+
+  it("keeps the tenant list OUT of the session cookie, however many tenants there are", async () => {
+    // The cookie used to carry every tenant, so its size grew with the user: at
+    // eight tenants it sealed past 4096 bytes (`session_too_large`), and just
+    // under that it overflowed Nginx's 4KB header buffer and the login came back
+    // as a bare 502 the app never saw. Either way that user could not sign in.
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    const many = Array.from({ length: 50 }, (_, i) => ({ id: `tenant-${i}`, name: `Workspace ${i}`, slug: `ws-${i}` }));
+    vi.mocked(authSession).mockResolvedValue({ user: { id: "u1" }, tenants: many } as never);
+    const session = fakeSession();
+    vi.mocked(getSession).mockResolvedValue(session as never);
+
+    const { POST } = await import("@/app/api/auth/session/route");
+    const res = await POST(req({ idToken: "good-token", refreshToken: "refresh-1" }));
+
+    expect(res.status).toBe(200);
+    // Still returned to the caller — the response body is not size-limited.
+    expect((await res.json()).tenants).toHaveLength(50);
+    expect(session).not.toHaveProperty("tenants");
     expect(session.save).toHaveBeenCalled();
   });
 
@@ -119,30 +142,22 @@ describe("POST /api/auth/session", () => {
     expect(typeof session.idTokenExp).toBe("number");
   });
 
-  it("coerces nested accounts (incl. account_id / memberships variants)", async () => {
+  it("returns only id/name/slug per tenant and skips rows without an id", async () => {
+    // Upstream sends whole tenant records; nothing beyond these three fields
+    // leaves this server, and an id-less row is not a selectable workspace.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
     vi.mocked(authSession).mockResolvedValue({
       user: { id: "u1" },
       tenants: [
-        // `accounts` with id + account_id variants and a name/slug
-        { id: "t1", accounts: [{ id: "a1", name: "Prod" }, { account_id: "a2", slug: "mkt" }] },
-        // falls back to `memberships` when `accounts` is absent
-        { id: "t2", memberships: [{ id: "a9", name: "Default" }] },
-        // entries without any id are dropped; no account source → []
-        { id: "t3", accounts: [{ name: "no-id" }] },
+        { id: "t1", name: "Prod", slug: "prod", settings: { secret: "x" }, status: "active" },
+        { name: "no-id" },
       ],
     } as never);
     vi.mocked(getSession).mockResolvedValue(fakeSession() as never);
 
     const { POST } = await import("@/app/api/auth/session/route");
-    const res = await POST(req({ idToken: "good-token" }));
-    const json = await res.json();
-    expect(json.tenants[0].accounts).toEqual([
-      { id: "a1", name: "Prod", slug: undefined },
-      { id: "a2", name: undefined, slug: "mkt" },
-    ]);
-    expect(json.tenants[1].accounts).toEqual([{ id: "a9", name: "Default", slug: undefined }]);
-    expect(json.tenants[2].accounts).toEqual([]);
+    const json = await (await POST(req({ idToken: "good-token" }))).json();
+    expect(json.tenants).toEqual([{ id: "t1", name: "Prod", slug: "prod" }]);
   });
 
   it("propagates MagickApiError status on bad token", async () => {
@@ -157,11 +172,9 @@ describe("POST /api/auth/session", () => {
   });
 
   it("reports an unwritable cookie as its own failure, not as an upstream one", async () => {
-    // iron-session throws outright past 4096 bytes, and this cookie carries an
-    // ID token, a refresh token and the whole tenant list with its nested
-    // accounts — a user with many tenants is the one who trips it. Reported as
-    // `auth_failed` (502) it pointed whoever debugged it at magick-master, the
-    // one system that was working fine.
+    // iron-session throws outright past 4096 bytes. Reported as `auth_failed`
+    // (502) it pointed whoever debugged it at magick-master, the one system that
+    // was working fine.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
     vi.mocked(authSession).mockResolvedValue({ user: { id: "u1" }, tenants: [] } as never);
     const session = fakeSession();
@@ -212,47 +225,97 @@ describe("POST /api/auth/context", () => {
     await expect(res.json()).resolves.toEqual({ error: "missing_fields" });
   });
 
-  it("401 when no idToken in session", async () => {
+  it("401 when the session has no usable credential", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(fakeSession({}) as never);
+    vi.mocked(getFreshIdToken).mockResolvedValue(null);
     const { POST } = await import("@/app/api/auth/context/route");
     const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
     expect(res.status).toBe(401);
     await expect(res.json()).resolves.toEqual({ error: "not_authenticated" });
+    expect(authMe).not.toHaveBeenCalled();
   });
 
-  it("403 when tenant not in known tenants", async () => {
+  it("403 when the tenant is not among the user's tenants (read live upstream)", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "tk", tenants: [{ id: "other" }] }) as never,
-    );
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockResolvedValue({ user: { id: "u1" }, tenants: [{ id: "other" }] } as never);
+    const session = fakeSession({ idToken: "tk" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
     const { POST } = await import("@/app/api/auth/context/route");
     const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ error: "tenant_not_accessible" });
+    expect(session.save).not.toHaveBeenCalled();
   });
 
-  it("happy path sets context + saves", async () => {
+  it("403 when upstream says the user belongs to no tenants at all", async () => {
+    // `[]` is a definite answer, unlike an absent list.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    const session = fakeSession({ idToken: "tk", tenants: [{ id: "t1" }] });
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockResolvedValue({ user: { id: "u1" }, tenants: [] } as never);
+    vi.mocked(getSession).mockResolvedValue(fakeSession({ idToken: "tk" }) as never);
+    const { POST } = await import("@/app/api/auth/context/route");
+    const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
+    expect(res.status).toBe(403);
+  });
+
+  it("happy path checks with the REFRESHED token, then sets context + saves", async () => {
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("fresh-tk");
+    vi.mocked(authMe).mockResolvedValue({ user: { id: "u1" }, tenants: [{ id: "t0" }, { id: "t1" }] } as never);
+    const session = fakeSession({ idToken: "fresh-tk" });
     vi.mocked(getSession).mockResolvedValue(session as never);
     const { POST } = await import("@/app/api/auth/context/route");
     const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({ ok: true, tenantId: "t1", accountId: "a1" });
+    expect(authMe).toHaveBeenCalledWith("fresh-tk");
     expect(session.tenantId).toBe("t1");
     expect(session.accountId).toBe("a1");
     expect(session.save).toHaveBeenCalled();
+    // Selecting a workspace must not put the tenant list (back) into the cookie.
+    expect(session).not.toHaveProperty("tenants");
   });
 
-  it("allows manual tenant when session has no tenants list", async () => {
+  it("allows a manual tenant when upstream sends no tenant list at all", async () => {
+    // Absent is "upstream did not say", not "belongs to none": magick-master's
+    // own per-call membership check still applies downstream.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    const session = fakeSession({ idToken: "tk" }); // no tenants
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockResolvedValue({ user: { id: "u1" } } as never);
+    const session = fakeSession({ idToken: "tk" });
     vi.mocked(getSession).mockResolvedValue(session as never);
     const { POST } = await import("@/app/api/auth/context/route");
     const res = await POST(req({ tenantId: "manual", accountId: "a1" }));
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toMatchObject({ ok: true, tenantId: "manual" });
+  });
+
+  it("fails CLOSED with tenant_check_failed when the tenant lookup errors", async () => {
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockRejectedValue(new MagickApiError(503, "upstream down", "http://test/auth/me"));
+    const session = fakeSession({ idToken: "tk" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
+    const { POST } = await import("@/app/api/auth/context/route");
+    const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
+    expect(res.status).toBe(502);
+    await expect(res.json()).resolves.toEqual({ error: "tenant_check_failed" });
+    expect(session.save).not.toHaveBeenCalled();
+    expect(session.destroy).not.toHaveBeenCalled();
+  });
+
+  it("401s and clears the session when upstream refuses the credential", async () => {
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockRejectedValue(new MagickApiError(401, "unauthorized", "http://test/auth/me"));
+    const session = fakeSession({ idToken: "tk" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
+    const { POST } = await import("@/app/api/auth/context/route");
+    const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
+    expect(res.status).toBe(401);
+    await expect(res.json()).resolves.toEqual({ error: "not_authenticated" });
+    expect(session.destroy).toHaveBeenCalled();
   });
 });
 
@@ -306,7 +369,6 @@ describe("GET /api/auth/me", () => {
       fakeSession({
         idToken: "tk",
         user: { id: "u1", email: "a@b.com" },
-        tenants: [{ id: "t1" }],
         tenantId: "t1",
         accountId: "a1",
       }) as never,
@@ -315,12 +377,14 @@ describe("GET /api/auth/me", () => {
     const res = await GET(new Request("http://localhost/api/auth/me"));
     expect(res.status).toBe(200);
     const json = await res.json();
+    // No tenant list: the app-shell guard answers from the cookie alone and the
+    // picker reads tenants live from /api/auth/tenants.
     expect(json).toEqual({
       authenticated: true,
       user: { id: "u1", email: "a@b.com" },
-      tenants: [{ id: "t1" }],
       context: { tenantId: "t1", accountId: "a1" },
     });
+    expect(authMe).not.toHaveBeenCalled();
   });
 
   it("401s and clears the cookie for an expired token with no way to re-mint it", async () => {
@@ -377,6 +441,5 @@ describe("GET /api/auth/me", () => {
     const json = await res.json();
     expect(json.context).toBeNull();
     expect(json.user).toBeNull();
-    expect(json.tenants).toEqual([]);
   });
 });

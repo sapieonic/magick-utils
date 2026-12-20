@@ -121,10 +121,18 @@ housekeeping.
 The Firebase ID token in the session cookie is **perishable — one hour, under an eight-hour cookie**.
 Never read `session.idToken` directly for an upstream call; go through `getTenantContext()`, which
 re-mints a near-expired token. The only exception is a route that runs *before* a workspace is chosen
-(`/api/accounts`), which has no tenant/account for `getTenantContext()` to return and uses
-`getFreshIdToken()` instead. Reaching past both reintroduces the 1-hour cliff that bounced customers to
+(`/api/auth/tenants`, `/api/accounts`, `/api/auth/context`), which has no tenant/account for
+`getTenantContext()` to return and uses `getFreshIdToken()` instead. Reaching past both reintroduces the 1-hour cliff that bounced customers to
 `/login` mid-session — `/api/accounts` was the last route still doing it, and it bounced anyone who
 clicked "Switch workspace" after idling. See BACKEND.md → *Token refresh*.
+
+**The session cookie must not grow with the user.** It holds the credential, the user and the selected
+workspace — nothing else. It used to also carry the user's tenant list, and a user in eight tenants sealed
+past iron-session's 4096 bytes (`session_too_large`) or, just under it, past Nginx's default 4KB
+upstream-header buffer, which turned the login into a bare 502 while the app logged success; either way
+they could not sign in. Tenants are read live (`lib/server/tenants.ts` → `/api/auth/tenants`), and
+`SESSION_COOKIE_BUDGET_BYTES` is enforced by a test against real sealing. Anything user-sized goes behind
+a live lookup or in MongoDB. See BACKEND.md → *Cookie budget*.
 
 **Sentiment and Key topics have two sources, and which one wins depends on the batch.** Core's calls list
 omits the `call_analysis` JSONB (it sends `null`), so records ingested from an older core carry no
