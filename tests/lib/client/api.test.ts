@@ -698,11 +698,36 @@ describe("fetchMe", () => {
   });
 
   it("ok → parsed body", async () => {
-    const me = { authenticated: true, tenants: [], context: { tenantId: "t", accountId: "a" } };
+    const me = { authenticated: true, context: { tenantId: "t", accountId: "a" } };
     const fetchMock = makeFetch({ "/api/auth/me": () => jsonRes(me) });
     vi.stubGlobal("fetch", fetchMock);
     const api = await freshApi();
     expect(await api.fetchMe()).toEqual(me);
+  });
+});
+
+// --- listTenants ---------------------------------------------------------
+
+describe("listTenants", () => {
+  it("reads the live tenant list from /api/auth/tenants", async () => {
+    const tenants = [{ id: "t1", name: "Prod" }, { id: "t2" }];
+    const fetchMock = makeFetch({ "/api/auth/tenants": () => jsonRes({ tenants }) });
+    vi.stubGlobal("fetch", fetchMock);
+    const api = await freshApi();
+    expect(await api.listTenants()).toEqual(tenants);
+    expect(fetchMock).toHaveBeenCalledWith("/api/auth/tenants", { cache: "no-store" });
+  });
+
+  it("answers null — 'could not load', not 'no workspaces' — on a server error or network fault", async () => {
+    vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => jsonRes({}, { ok: false, status: 502 }) }));
+    expect(await (await freshApi()).listTenants()).toBeNull();
+    vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => { throw new Error("offline"); } }));
+    expect(await (await freshApi()).listTenants()).toBeNull();
+  });
+
+  it("answers [] (a real 'none') for an ok body without a tenants array", async () => {
+    vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => jsonRes({}) }));
+    expect(await (await freshApi()).listTenants()).toEqual([]);
   });
 });
 

@@ -124,13 +124,12 @@ describe("POST /api/auth/refresh", () => {
     expect(authMe).not.toHaveBeenCalled();
   });
 
-  it("re-stamps the credential without touching tenants or the workspace", async () => {
+  it("re-stamps the credential without touching the user or the workspace", async () => {
     const session = fakeSession({
       idToken: jwt(Date.now() - 60_000),
       idTokenExp: Date.now() - 60_000,
       refreshToken: "stored-r",
       user: { id: "u1" },
-      tenants: [{ id: "t1" }],
       tenantId: "t1",
       accountId: "a1",
     });
@@ -144,9 +143,9 @@ describe("POST /api/auth/refresh", () => {
     expect(session.refreshToken).toBe("stored-r");
     expect(session.idTokenExp).toBeGreaterThan(Date.now());
     expect(session.save).toHaveBeenCalled();
-    // Re-running the login exchange here would rewrite these — and log a bogus
-    // "login" line every hour.
-    expect(session.tenants).toEqual([{ id: "t1" }]);
+    // The workspace the user is standing in survives the swap; re-running the
+    // login exchange here would also log (and stamp upstream) a bogus login every hour.
+    expect(session.user).toEqual({ id: "u1" });
     expect(session.tenantId).toBe("t1");
     expect(session.accountId).toBe("a1");
   });

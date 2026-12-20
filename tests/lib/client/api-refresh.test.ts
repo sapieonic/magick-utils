@@ -119,6 +119,22 @@ describe("postRefresh", () => {
   });
 });
 
+describe("listTenants", () => {
+  it("sends the user to /login when the session is gone", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => res(401, { error: "not_authenticated" })));
+    const api = await freshApi();
+    expect(await api.listTenants()).toBeNull();
+    expect(window.location.href).toBe("/login");
+  });
+
+  it("does not redirect on a server error", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => res(502, { error: "tenants_failed" })));
+    const api = await freshApi();
+    expect(await api.listTenants()).toBeNull();
+    expect(window.location.href).toBe("http://localhost/campaigns");
+  });
+});
+
 describe("postLogout", () => {
   it("POSTs to the logout route so the server session is destroyed", async () => {
     let url = "";

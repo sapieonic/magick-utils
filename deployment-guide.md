@@ -247,6 +247,17 @@ server {
         # Streamed responses (LLM chat SSE, CSV export) — don't buffer.
         proxy_buffering off;
         proxy_read_timeout 300s;
+
+        # Room for the app's response headers. proxy_buffer_size must hold the
+        # WHOLE upstream header block — Set-Cookie included — even with
+        # buffering off, and its 4k default sits right next to the size of the
+        # session cookie set at login. Overflowing it turns the login into a
+        # bare 502 ("upstream sent too big header") while the app logs success.
+        # Raising proxy_buffer_size alone fails nginx -t: the busy-buffers size
+        # it implies outgrows the default proxy_buffers. Set them together.
+        proxy_buffer_size       16k;
+        proxy_buffers           8 16k;
+        proxy_busy_buffers_size 32k;
     }
 }
 NGINX
@@ -381,6 +392,20 @@ The app container isn't reachable on `127.0.0.1:3008`.
 - `docker compose ps` — is `app` running and `healthy`?
 - `curl http://127.0.0.1:3008/api/health` — does it respond directly?
 - `docker compose logs app --tail=50` — startup errors?
+
+### Login shows "session 502" (but the app logged a successful login)
+
+The 502 came from Nginx, not the app: the login response's headers (mostly the session cookie) did not
+fit Nginx's `proxy_buffer_size`. The app's own error responses always carry a JSON `error` field, so a
+login page showing the bare status ("session 502") means the response never left Nginx. Confirm in the
+Nginx error log:
+```bash
+sudo grep "upstream sent too big header" /var/log/nginx/error.log | tail
+```
+Fix: add the three `proxy_buffer*` lines from step 5 to the server block, then
+`sudo nginx -t && sudo systemctl reload nginx`. The app keeps its session cookie under ~3.5KB
+whatever the user (tenants are read live, not stored in it), so the default 4k buffer is enough on
+current builds; the larger buffer is headroom.
 
 ### Container keeps restarting
 

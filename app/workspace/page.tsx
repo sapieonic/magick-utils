@@ -1,10 +1,10 @@
 "use client";
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Badge, Button, Card, Icon, cx } from "@/components/ui";
 import { Logo } from "@/components/Logo";
 import { WORKSPACES } from "@/lib/data";
-import { backendStatus, fetchMe, listAccounts, postContext, type SessionAccountInfo, type SessionTenantInfo } from "@/lib/api";
+import { backendStatus, listAccounts, listTenants, postContext, type SessionAccountInfo, type SessionTenantInfo } from "@/lib/api";
 import { useApp } from "@/lib/store";
 import type { Workspace } from "@/lib/types";
 
@@ -19,8 +19,13 @@ export default function WorkspacePage() {
   const [showAcctSuggest, setShowAcctSuggest] = useState(false);
   const [backendOn, setBackendOn] = useState(false);
   const [list, setList] = useState<Workspace[]>(WORKSPACES);
-  // Live tenants the user belongs to (from the login payload); empty in mock mode.
+  // Live tenants the user belongs to (read from magick-master); empty in mock mode.
   const [liveTenants, setLiveTenants] = useState<SessionTenantInfo[]>([]);
+  // The live list can fail where the cookie never could: keep "couldn't load"
+  // distinct from "you belong to none", or a transient upstream blip tells the
+  // user they have no workspaces and leaves them typing raw UUIDs.
+  const [tenantsLoading, setTenantsLoading] = useState(false);
+  const [tenantsFailed, setTenantsFailed] = useState(false);
   // Accounts for the currently selected tenant, fetched on demand (cascade) since
   // the login payload doesn't nest them. Empty ⇒ manual account entry.
   const [accountsForTenant, setAccountsForTenant] = useState<SessionAccountInfo[]>([]);
@@ -38,21 +43,23 @@ export default function WorkspacePage() {
     return () => document.removeEventListener("mousedown", h);
   }, []);
 
+  const loadTenants = useCallback(async () => {
+    setTenantsLoading(true);
+    const tenants = await listTenants();
+    setTenantsLoading(false);
+    setTenantsFailed(tenants === null);
+    const known = tenants ?? [];
+    setLiveTenants(known);
+    setList(known.map((t) => ({ name: t.name ?? t.id, tenant: t.id, account: "", role: "" })));
+  }, []);
+
   // when the backend is live, populate suggestions from the user's real tenants
   useEffect(() => {
-    backendStatus().then(async (s) => {
+    backendStatus().then((s) => {
       setBackendOn(s.backend);
-      if (!s.backend) return;
-      const me = await fetchMe().catch(() => null);
-      if (me?.tenants?.length) {
-        setLiveTenants(me.tenants);
-        setList(me.tenants.map((t) => ({ name: t.name ?? t.id, tenant: t.id, account: "", role: "" })));
-      } else {
-        setLiveTenants([]);
-        setList([]);
-      }
+      if (s.backend) void loadTenants();
     });
-  }, []);
+  }, [loadTenants]);
 
   // Cascade: once a known tenant is selected in live mode, fetch its accounts so
   // the user picks from a list instead of typing an id. Auto-selects a sole
@@ -127,9 +134,12 @@ export default function WorkspacePage() {
         });
         router.push("/dashboard");
       } catch (err) {
-        const msg = String(err).includes("tenant_not_accessible")
+        const reason = String(err);
+        const msg = reason.includes("tenant_not_accessible")
           ? `You don't have access to ${t}. Pick one of your workspaces below.`
-          : `Couldn't open ${t} / ${a}. Check the IDs and try again.`;
+          : reason.includes("tenant_check_failed")
+            ? `Couldn't confirm your access to ${t} just now. Please try again.`
+            : `Couldn't open ${t} / ${a}. Check the IDs and try again.`;
         setError(msg);
         setLoading(false);
       }
@@ -169,7 +179,10 @@ export default function WorkspacePage() {
 
           <form onSubmit={submit} className="mt-6 space-y-4" ref={wrapRef}>
             <div className="relative">
-              <label className="block text-[13px] font-semibold text-slate-600 mb-1.5">Tenant ID</label>
+              <label className="block text-[13px] font-semibold text-slate-600 mb-1.5">
+                Tenant ID
+                {tenantsLoading && <span className="ml-2 font-normal text-slate-400">loading your workspaces…</span>}
+              </label>
               <div className="relative flex items-center">
                 <Icon name="Hash" size={16} className="absolute left-3 text-slate-400 pointer-events-none" />
                 <input
@@ -196,7 +209,23 @@ export default function WorkspacePage() {
               {showSuggest && (
                 <div className="absolute left-0 right-0 z-30 mt-2 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl fade-up">
                   <div className="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-400">Your workspaces</div>
-                  {list.length === 0 && <div className="px-2.5 py-2 text-[13px] text-slate-400">No workspaces found — enter IDs manually.</div>}
+                  {tenantsFailed ? (
+                    <div className="px-2.5 py-2 text-[13px] text-slate-500">
+                      Couldn&apos;t load your workspaces.{" "}
+                      <button
+                        type="button"
+                        onClick={() => void loadTenants()}
+                        disabled={tenantsLoading}
+                        className="font-semibold text-[var(--accent-strong)] hover:underline disabled:opacity-50"
+                      >
+                        {tenantsLoading ? "Retrying…" : "Retry"}
+                      </button>{" "}
+                      or enter IDs manually.
+                    </div>
+                  ) : (
+                    list.length === 0 &&
+                    !tenantsLoading && <div className="px-2.5 py-2 text-[13px] text-slate-400">No workspaces found — enter IDs manually.</div>
+                  )}
                   {list.map((w: Workspace) => (
                     <button type="button" key={w.tenant} onClick={() => chooseTenant(w.tenant, w.account || undefined)} className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 hover:bg-slate-100 transition-colors text-left">
                       <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-white text-xs font-bold shrink-0" style={{ background: "var(--brand-grad)" }}>

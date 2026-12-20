@@ -4,9 +4,8 @@ vi.mock("@/lib/server/env", () => ({
   isAuthConfigured: vi.fn(),
 }));
 
-// `getFreshIdToken` is what the route Bearers upstream — `getSession` is now
-// consulted only for the tenant allow-list. Both are mocked so a test can make
-// the two disagree and prove which one reaches magick-master.
+// `getFreshIdToken` is what the route Bearers upstream. `getSession` is mocked
+// only so a test can prove the route never reads the cookie for a tenant check.
 vi.mock("@/lib/server/session", () => ({
   getSession: vi.fn(),
   getFreshIdToken: vi.fn(),
@@ -32,10 +31,6 @@ import { listTenantAccounts, MagickApiError } from "@/lib/server/magick-client";
 function req(tenantId?: string) {
   const qs = tenantId === undefined ? "" : `?tenantId=${encodeURIComponent(tenantId)}`;
   return new Request(`http://localhost/api/accounts${qs}`);
-}
-
-function fakeSession(initial: Record<string, unknown> = {}) {
-  return { ...initial, save: vi.fn(), destroy: vi.fn() } as Record<string, unknown>;
 }
 
 describe("GET /api/accounts", () => {
@@ -64,7 +59,6 @@ describe("GET /api/accounts", () => {
 
   it("401 when the session has no usable credential", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(fakeSession({}) as never);
     // Null covers both "never signed in" and "the refresh token is permanently
     // dead, so the session was just destroyed".
     vi.mocked(getFreshIdToken).mockResolvedValue(null);
@@ -74,22 +68,24 @@ describe("GET /api/accounts", () => {
     await expect(res.json()).resolves.toEqual({ error: "not_authenticated" });
   });
 
-  it("403 when tenant not in known tenants", async () => {
+  it("leaves tenant membership to magick-master: no cookie read, upstream 403 passed through", async () => {
+    // The local pre-check read a tenant list cached in the session cookie, and
+    // that list is what grew the cookie past the size limits. Upstream's
+    // tenant-context middleware 403s a non-member on this very call.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "tk", tenants: [{ id: "other" }] }) as never,
+    vi.mocked(listTenantAccounts).mockRejectedValue(
+      new MagickApiError(403, "You are not a member of this tenant", "http://test/accounts"),
     );
     const { GET } = await import("@/app/api/accounts/route");
-    const res = await GET(req("t1"));
+    const res = await GET(req("not-mine"));
     expect(res.status).toBe(403);
-    await expect(res.json()).resolves.toEqual({ error: "tenant_not_accessible" });
+    await expect(res.json()).resolves.toMatchObject({ error: "accounts_failed" });
+    expect(listTenantAccounts).toHaveBeenCalledWith("tk", "not-mine");
+    expect(getSession).not.toHaveBeenCalled();
   });
 
   it("maps accounts and drops deleted ones", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "tk", tenants: [{ id: "t1" }] }) as never,
-    );
     vi.mocked(listTenantAccounts).mockResolvedValue({
       accounts: [
         { id: "a1", tenant_id: "t1", name: "Prod", slug: "prod", status: "active" },
@@ -114,9 +110,6 @@ describe("GET /api/accounts", () => {
     // `session.idToken` directly is what kept this one screen on the 1-hour
     // cliff after every other screen had been fixed.
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "expired-tk", tenants: [{ id: "t1" }] }) as never,
-    );
     vi.mocked(getFreshIdToken).mockResolvedValue("fresh-tk");
     vi.mocked(listTenantAccounts).mockResolvedValue({ accounts: [] } as never);
 
@@ -129,21 +122,8 @@ describe("GET /api/accounts", () => {
     expect(listTenantAccounts).not.toHaveBeenCalledWith("expired-tk", "t1");
   });
 
-  it("allows manual tenant when session has no tenants list", async () => {
-    vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(fakeSession({ idToken: "tk" }) as never);
-    vi.mocked(listTenantAccounts).mockResolvedValue({ accounts: [] } as never);
-    const { GET } = await import("@/app/api/accounts/route");
-    const res = await GET(req("manual"));
-    expect(res.status).toBe(200);
-    await expect(res.json()).resolves.toEqual({ accounts: [] });
-  });
-
   it("propagates MagickApiError status", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "tk", tenants: [{ id: "t1" }] }) as never,
-    );
     vi.mocked(listTenantAccounts).mockRejectedValue(
       new MagickApiError(403, "forbidden", "http://test/accounts"),
     );
@@ -155,9 +135,6 @@ describe("GET /api/accounts", () => {
 
   it("falls back to 502 on a generic error", async () => {
     vi.mocked(isAuthConfigured).mockReturnValue(true);
-    vi.mocked(getSession).mockResolvedValue(
-      fakeSession({ idToken: "tk", tenants: [{ id: "t1" }] }) as never,
-    );
     vi.mocked(listTenantAccounts).mockRejectedValue(new Error("network down"));
     const { GET } = await import("@/app/api/accounts/route");
     const res = await GET(req("t1"));

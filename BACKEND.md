@@ -23,7 +23,10 @@ the worker when the backend is configured.
 - `env.ts` — typed config + the `*Configured` flags.
 - `types.ts` — contracts: `TenantContext`, `BatchDoc`, `NormalizedRecord`, `Job`, `AggregatesDoc`, `Insight`.
 - `session.ts` — iron-session cookie; `getTenantContext()` (null when not logged in / unconfigured, and
-  the one place a stored ID token is refreshed before use — see *Token refresh*).
+  the one place a stored ID token is refreshed before use — see *Token refresh*). Holds the credential,
+  the user and the selected workspace — nothing that grows with the user (see *Cookie budget*).
+- `tenants.ts` — the user's tenants, read live from magick-master `GET /auth/me` for the workspace
+  picker and for validating a workspace selection. Never cached in the cookie.
 - `firebase-token.ts` — exchanges a Firebase refresh token for a fresh ID token via Google's
   secure-token endpoint; classifies a failure as permanent (re-login) or transient (retry).
 - `magick-client.ts` — typed magick-master client (`authSession`/`authMe`, `MagickClient` — which also
@@ -66,11 +69,15 @@ places cooperate, and they are deliberately independent so that losing one degra
 2. **Every route handler**, via `getTenantContext()`. It re-mints a near-expired token from the stored
    refresh token before handing it to any caller. This is why campaigns, ingest, export and analytics
    all inherit the fix with no per-route logic — and why reaching into `session.idToken` directly is a
-   bug that reintroduces the one-hour cliff. The **one** legitimate exception is `/api/accounts`, which
-   runs before a workspace is chosen and so has no tenant/account for `getTenantContext()` to return;
-   it uses `getFreshIdToken()` instead. That route was the last screen still on the cliff — a user who
+   bug that reintroduces the one-hour cliff. The **only** legitimate exceptions are the workspace
+   picker's routes — `/api/auth/tenants`, `/api/accounts` and `/api/auth/context` — which run before a
+   workspace is chosen and so have no tenant/account for `getTenantContext()` to return; they use
+   `getFreshIdToken()` instead. `/api/accounts` was the last screen still on the cliff — a user who
    idled an hour, came back to a working dashboard and clicked "Switch workspace" was bounced by the
-   account cascade alone.
+   account cascade alone. The two tenant routes go through `lookupSessionTenants()`
+   (`lib/server/tenants.ts`), which also re-mints and retries once on an upstream 401 the way
+   `MagickClient` does (point 3): `authMe` has no retry of its own, and taking that 401 at face value
+   would sign a user out over a token that was only stale because Google was briefly unreachable.
 3. **`MagickClient` itself**, which on a magick-master 401 mints a replacement and retries the call
    **once**. This catches the case the freshness check cannot: revoking a user kills the refresh token
    while the ID token still has minutes left on it, so nothing looks stale until upstream refuses it.
@@ -103,11 +110,23 @@ Notes for anyone changing this:
   Mind the caveat the file itself states: pino wildcards are single-segment, so `*.refreshToken` does
   **not** cover a nested `context.job.refreshToken`. Nothing logs a whole `Job` or `TenantContext`
   today; if you add such a call site, the redaction will not save you.
-- **Cookie budget.** iron-session *throws* above 4096 bytes. The session already holds an ID token
-  (~1KB), the refresh token, and a `tenants[]` array with nested accounts. `getTenantContext()` and
-  `/api/auth/refresh` therefore tolerate a failed save rather than letting one oversized cookie 500
-  every screen; login cannot tolerate it and reports `session_too_large` rather than blaming
-  magick-master for a cookie this app could not write.
+- **Cookie budget.** Two hard ceilings sit on this cookie: iron-session *throws* above 4096 bytes,
+  and Nginx's `proxy_buffer_size` (4KB by default) must hold the WHOLE upstream response header block,
+  `Set-Cookie` included — overflow it and Nginx answers with a bare **502** while the app logs a
+  successful login. The cookie used to also carry the user's `tenants[]`, so it grew with every
+  workspace they belonged to: a user in eight tenants reached 4254 bytes and could not sign in at all
+  (`session_too_large`, or the login page's "session 502" just under the limit). Tenants are now read
+  live (`lib/server/tenants.ts`), and the cookie holds only the credential, the user and the selected
+  workspace — about 2.5–3KB depending on the ID token (2.5KB in a local run with a Google-shaped
+  token; ~3.2KB for the size test's deliberately large fixture), the same for one tenant or two hundred.
+  In the same local run the pre-fix code set a ~4KB cookie for eight tenants, which reproduced the
+  Nginx 502 exactly; Nginx's default buffer starts refusing at roughly 3.75KB of cookie. `SESSION_COOKIE_BUDGET_BYTES` (3584) is enforced by
+  `tests/lib/server/session-cookie-size.test.ts` against real sealing. **Never add a field whose size
+  depends on the user** (lists, free text, upstream payloads) — put it behind a live lookup or in
+  MongoDB. A cookie issued before the change sheds its `tenants` on that session's next save
+  (`RETIRED_SESSION_FIELDS`). `getTenantContext()` and `/api/auth/refresh` still tolerate a failed save
+  rather than letting one oversized cookie 500 every screen; login reports `session_too_large` rather
+  than blaming magick-master. The deployment guide also raises Nginx's header buffer, as headroom.
 - **`ttl`, not `cookieOptions.maxAge`.** Setting `maxAge` yourself takes an iron-session branch that
   leaves `ttl` at its 14-day default and derives neither value from the other — which left the seal
   replayable for ~13 days after the browser dropped the cookie. Passing `ttl` alone derives
@@ -559,9 +578,11 @@ longer skippable. The records stamp has no such problem: it is detail-to-detail 
 | Route | Method | Purpose |
 |-------|--------|---------|
 | `/api/health` | GET | config status |
-| `/api/auth/session` | POST `{idToken}` | exchange Firebase token → store session, return tenants |
-| `/api/auth/context` | POST `{tenantId,accountId}` | select workspace (validated vs memberships) |
-| `/api/auth/me` | GET | current session/user/context |
+| `/api/auth/session` | POST `{idToken}` | exchange Firebase token → store session (credential + user only), return tenants |
+| `/api/auth/tenants` | GET | the user's tenants, live from magick-master `GET /auth/me` (workspace picker) |
+| `/api/auth/context` | POST `{tenantId,accountId}` | select workspace (tenant validated live vs the user's tenants; fails closed) |
+| `/api/auth/me` | GET | current session/user/context — cookie only, no upstream call (app-shell guard) |
+| `/api/accounts` | GET `?tenantId=` | a tenant's accounts (magick-master `GET /accounts`; it enforces membership) |
 | `/api/auth/logout` | POST | destroy session |
 | `/api/campaigns` | GET `?range=`\|`?ids=` | list batches (bulk-dispatch jobs → BatchDocs) |
 | `/api/ingest` | POST `{batchIds,type?}` | enqueue ingest/merge job → `{jobId,total}` |
@@ -637,7 +658,8 @@ mock/canned output when the backend/LLM is off.
    - If `NEXT_PUBLIC_FIREBASE_*` is set → use **Continue with Google** or email/password (real Firebase).
    - Otherwise → expand **“Sign in with a Firebase ID token (testing)”**, paste a valid Firebase ID
      token (grab one from the real MagickVoice app's DevTools, or via the Firebase CLI), → **Use ID token**.
-4. On `/workspace`, the dropdown is populated from your real tenants (`/auth/me`). Pick a tenant and its
+4. On `/workspace`, the dropdown is populated from your real tenants (`/api/auth/tenants` → magick-master
+   `GET /auth/me`, read live — never from the cookie). Pick a tenant and its
    **accounts cascade in** (fetched from magick-master `GET /accounts` via `/api/accounts?tenantId=`) — a
    sole account auto-selects, several open a picker, and manual entry still works if none come back. →
    **Continue** (calls `/api/auth/context`, which magick-master membership-checks).
