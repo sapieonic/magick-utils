@@ -2,11 +2,18 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@/lib/server/env", () => ({
   isAuthConfigured: vi.fn(),
+  isTokenRefreshConfigured: () => true,
 }));
 
 vi.mock("@/lib/server/session", () => ({
   getSession: vi.fn(),
   getFreshIdToken: vi.fn(),
+  persistRefreshedCredential: vi.fn(),
+}));
+
+vi.mock("@/lib/server/firebase-token", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/firebase-token")>()),
+  mintIdToken: vi.fn(),
 }));
 
 vi.mock("@/lib/server/magick-client", async () => {
@@ -22,11 +29,12 @@ vi.mock("@/lib/server/magick-client", async () => {
 });
 
 import { isAuthConfigured } from "@/lib/server/env";
-import { getFreshIdToken, getSession } from "@/lib/server/session";
+import { getFreshIdToken, getSession, persistRefreshedCredential } from "@/lib/server/session";
+import { mintIdToken } from "@/lib/server/firebase-token";
 import { authMe, MagickApiError } from "@/lib/server/magick-client";
 
-function fakeSession() {
-  return { save: vi.fn(), destroy: vi.fn() };
+function fakeSession(data: Record<string, unknown> = {}) {
+  return { ...data, save: vi.fn(), destroy: vi.fn() };
 }
 
 describe("GET /api/auth/tenants", () => {
@@ -87,8 +95,23 @@ describe("GET /api/auth/tenants", () => {
     await expect(res.json()).resolves.toEqual({ tenants: [] });
   });
 
-  it("401s and clears the session when upstream refuses the credential", async () => {
-    const session = fakeSession();
+  it("re-mints and retries once on an upstream 401 instead of signing the user out", async () => {
+    const session = fakeSession({ refreshToken: "r1" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
+    vi.mocked(authMe)
+      .mockRejectedValueOnce(new MagickApiError(401, "expired", "http://test/auth/me"))
+      .mockResolvedValueOnce({ tenants: [{ id: "t1" }] } as never);
+    vi.mocked(mintIdToken).mockResolvedValue({ idToken: "fresh", refreshToken: "r1" } as never);
+    const { GET } = await import("@/app/api/auth/tenants/route");
+    const res = await GET(new Request("http://localhost/api/auth/tenants"));
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({ tenants: [{ id: "t1" }] });
+    expect(persistRefreshedCredential).toHaveBeenCalled();
+    expect(session.destroy).not.toHaveBeenCalled();
+  });
+
+  it("401s and clears the session when upstream refuses and nothing can re-mint", async () => {
+    const session = fakeSession(); // no refresh token
     vi.mocked(getSession).mockResolvedValue(session as never);
     vi.mocked(authMe).mockRejectedValue(new MagickApiError(401, "unauthorized", "http://test/auth/me"));
     const { GET } = await import("@/app/api/auth/tenants/route");

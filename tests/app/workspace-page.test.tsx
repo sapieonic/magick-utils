@@ -66,12 +66,37 @@ describe("workspace picker", () => {
     expect(push).not.toHaveBeenCalled();
   });
 
-  it("falls back to manual entry when the tenant lookup returns nothing", async () => {
+  it("says 'no workspaces' only when the lookup genuinely returned none", async () => {
     api.listTenants.mockResolvedValue([]);
     const user = userEvent.setup();
     render(<WorkspacePage />);
     await waitFor(() => expect(api.listTenants).toHaveBeenCalled());
     await user.click(screen.getByPlaceholderText("tenant_xxxx"));
     expect(await screen.findByText(/No workspaces found/)).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn't load your workspaces/)).not.toBeInTheDocument();
+  });
+
+  it("shows a failed lookup as 'couldn't load' with Retry, and recovers on retry", async () => {
+    // null = the live lookup failed (upstream blip). Rendering that as "No
+    // workspaces found" told users they had none and left them typing UUIDs.
+    api.listTenants.mockResolvedValueOnce(null).mockResolvedValueOnce(TENANTS);
+    const user = userEvent.setup();
+    render(<WorkspacePage />);
+    await waitFor(() => expect(api.listTenants).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByPlaceholderText("tenant_xxxx"));
+    expect(await screen.findByText(/Couldn't load your workspaces/)).toBeInTheDocument();
+    expect(screen.queryByText(/No workspaces found/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Workspace 0")).toBeInTheDocument();
+    expect(api.listTenants).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Couldn't load your workspaces/)).not.toBeInTheDocument();
+  });
+
+  it("never calls the live lookup in demo mode", async () => {
+    api.backendStatus.mockResolvedValue({ backend: false, llm: false });
+    render(<WorkspacePage />);
+    await waitFor(() => expect(api.backendStatus).toHaveBeenCalled());
+    expect(api.listTenants).not.toHaveBeenCalled();
   });
 });

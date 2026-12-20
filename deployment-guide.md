@@ -253,7 +253,8 @@ server {
         # buffering off, and its 4k default sits right next to the size of the
         # session cookie set at login. Overflowing it turns the login into a
         # bare 502 ("upstream sent too big header") while the app logs success.
-        # nginx -t requires busy_buffers >= buffer_size, hence all three.
+        # Raising proxy_buffer_size alone fails nginx -t: the busy-buffers size
+        # it implies outgrows the default proxy_buffers. Set them together.
         proxy_buffer_size       16k;
         proxy_buffers           8 16k;
         proxy_busy_buffers_size 32k;

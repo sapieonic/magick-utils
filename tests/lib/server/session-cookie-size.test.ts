@@ -76,11 +76,12 @@ describe("session cookie size", () => {
     expect(SESSION_COOKIE_BUDGET_BYTES - cookieLength()).toBeGreaterThanOrEqual(200);
   });
 
-  it("leaves Nginx's default 4KB header buffer room for the rest of the response", () => {
-    // The budget is only useful if it is meaningfully under both hard ceilings:
-    // iron-session's 4096, and the 4KB proxy buffer that must also hold every
-    // other response header. A cookie under the first but not the second is
-    // exactly what produced the bare "session 502" at login.
+  it("pins the budget ≥512 bytes under 4096, so raising it is a deliberate test change", () => {
+    // Not a size measurement (the tests around it are) — a policy pin. The budget
+    // is only useful if it is meaningfully under both hard ceilings: iron-session's
+    // 4096, and Nginx's 4KB proxy buffer, which must also hold every other
+    // response header (it starts refusing at roughly 3.75KB of cookie). A cookie
+    // under the first but not the second produced the bare "session 502" at login.
     expect(SESSION_COOKIE_BUDGET_BYTES).toBeLessThanOrEqual(4096 - 512);
   });
 

@@ -79,7 +79,7 @@ export function sessionOptions(): SessionOptions {
  *  4KB for every other header.
  *
  *  The cookie used to also carry the user's tenant list, so its size grew with
- *  every workspace they belonged to: at eight tenants it sealed to ~4.3KB and
+ *  every workspace they belonged to: at eight tenants it reached 4254 bytes and
  *  that user could not sign in at all. Tenants are now read live
  *  (`lib/server/tenants.ts`). Anything whose size depends on the user — lists,
  *  free text, upstream payloads — belongs in a live lookup or in MongoDB, never

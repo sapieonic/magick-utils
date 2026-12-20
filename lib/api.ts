@@ -342,7 +342,9 @@ export interface SessionTenantInfo {
 }
 
 /** Exchange a Firebase ID token for a BFF session. Returns the tenants the user
- *  belongs to (for the workspace picker), or throws with a readable message.
+ *  belongs to as of login, or throws with a readable message. The picker does
+ *  not use these — it reads the live list via `listTenants()` — and the session
+ *  does not store them.
  *
  *  Pass `refreshToken` whenever the sign-in produced one: the ID token dies after
  *  an hour and the session cookie lives eight, so it is the refresh token that
@@ -365,18 +367,20 @@ export async function postSession(
 }
 
 /** List the tenants the signed-in user belongs to, for the workspace picker.
- *  Read live by the server (the session cookie does not carry them). Returns []
- *  when the request fails, so the picker falls back to manual tenant entry; a
- *  401 bounces to login like every other expired-session response. */
-export async function listTenants(): Promise<SessionTenantInfo[]> {
+ *  Read live by the server (the session cookie does not carry them), so unlike
+ *  the cookie it can fail: returns `null` when it did — a server error or a
+ *  network fault — which the picker must show as "couldn't load, retry", NOT as
+ *  "you have no workspaces". `[]` is a real answer. A 401 bounces to login like
+ *  every other expired-session response. */
+export async function listTenants(): Promise<SessionTenantInfo[] | null> {
   try {
     const res = await fetch("/api/auth/tenants", { cache: "no-store" });
-    if (handleSessionExpiry(res)) return [];
-    if (!res.ok) return [];
+    if (handleSessionExpiry(res)) return null;
+    if (!res.ok) return null;
     const j = await res.json();
-    return (j.tenants ?? []) as SessionTenantInfo[];
+    return Array.isArray(j.tenants) ? (j.tenants as SessionTenantInfo[]) : [];
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -450,8 +454,8 @@ export async function postLogout(): Promise<boolean> {
  *  stops carrying a dead one. Called by `SessionRefresher` on every
  *  `onIdTokenChanged` and on every tab wake — never by a screen.
  *
- *  Deliberately NOT `postSession`: that route re-runs the login exchange, resets
- *  `tenants` and writes a "login" log line, so routing an hourly refresh through
+ *  Deliberately NOT `postSession`: that route re-runs the login exchange (which
+ *  stamps a login upstream) and writes a "login" log line, so routing an hourly refresh through
  *  it would invent a login event every hour. Returns false when the hand-off
  *  didn't stick (the 401 case has already redirected to /login, because the
  *  server destroys a session whose credential upstream refuses) so the caller

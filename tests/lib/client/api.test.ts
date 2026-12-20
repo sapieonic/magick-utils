@@ -718,14 +718,14 @@ describe("listTenants", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/auth/tenants", { cache: "no-store" });
   });
 
-  it("falls back to [] (manual entry) on a server error or network fault", async () => {
+  it("answers null — 'could not load', not 'no workspaces' — on a server error or network fault", async () => {
     vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => jsonRes({}, { ok: false, status: 502 }) }));
-    expect(await (await freshApi()).listTenants()).toEqual([]);
+    expect(await (await freshApi()).listTenants()).toBeNull();
     vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => { throw new Error("offline"); } }));
-    expect(await (await freshApi()).listTenants()).toEqual([]);
+    expect(await (await freshApi()).listTenants()).toBeNull();
   });
 
-  it("answers [] for a body without a tenants array", async () => {
+  it("answers [] (a real 'none') for an ok body without a tenants array", async () => {
     vi.stubGlobal("fetch", makeFetch({ "/api/auth/tenants": () => jsonRes({}) }));
     expect(await (await freshApi()).listTenants()).toEqual([]);
   });

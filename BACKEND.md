@@ -69,12 +69,15 @@ places cooperate, and they are deliberately independent so that losing one degra
 2. **Every route handler**, via `getTenantContext()`. It re-mints a near-expired token from the stored
    refresh token before handing it to any caller. This is why campaigns, ingest, export and analytics
    all inherit the fix with no per-route logic — and why reaching into `session.idToken` directly is a
-   bug that reintroduces the one-hour cliff. The **one** legitimate exception is the workspace picker's
-   routes — `/api/auth/tenants`, `/api/accounts` and `/api/auth/context` — which run before a workspace
-   is chosen and so have no tenant/account for `getTenantContext()` to return; they use
-   `getFreshIdToken()` instead. That route was the last screen still on the cliff — a user who
+   bug that reintroduces the one-hour cliff. The **only** legitimate exceptions are the workspace
+   picker's routes — `/api/auth/tenants`, `/api/accounts` and `/api/auth/context` — which run before a
+   workspace is chosen and so have no tenant/account for `getTenantContext()` to return; they use
+   `getFreshIdToken()` instead. `/api/accounts` was the last screen still on the cliff — a user who
    idled an hour, came back to a working dashboard and clicked "Switch workspace" was bounced by the
-   account cascade alone.
+   account cascade alone. The two tenant routes go through `lookupSessionTenants()`
+   (`lib/server/tenants.ts`), which also re-mints and retries once on an upstream 401 the way
+   `MagickClient` does (point 3): `authMe` has no retry of its own, and taking that 401 at face value
+   would sign a user out over a token that was only stale because Google was briefly unreachable.
 3. **`MagickClient` itself**, which on a magick-master 401 mints a replacement and retries the call
    **once**. This catches the case the freshness check cannot: revoking a user kills the refresh token
    while the ID token still has minutes left on it, so nothing looks stale until upstream refuses it.
@@ -111,12 +114,13 @@ Notes for anyone changing this:
   and Nginx's `proxy_buffer_size` (4KB by default) must hold the WHOLE upstream response header block,
   `Set-Cookie` included — overflow it and Nginx answers with a bare **502** while the app logs a
   successful login. The cookie used to also carry the user's `tenants[]`, so it grew with every
-  workspace they belonged to: a user in eight tenants sealed to ~4.3KB and could not sign in at all
+  workspace they belonged to: a user in eight tenants reached 4254 bytes and could not sign in at all
   (`session_too_large`, or the login page's "session 502" just under the limit). Tenants are now read
   live (`lib/server/tenants.ts`), and the cookie holds only the credential, the user and the selected
-  workspace — ~2.5KB for a real Google sign-in and ~3.2KB for the size test's deliberately large
-  fixture, the same for one tenant or two hundred (a pre-fix eight-tenant login set a ~4KB cookie,
-  which reproduced the Nginx 502 exactly). `SESSION_COOKIE_BUDGET_BYTES` (3584) is enforced by
+  workspace — about 2.5–3KB depending on the ID token (2.5KB in a local run with a Google-shaped
+  token; ~3.2KB for the size test's deliberately large fixture), the same for one tenant or two hundred.
+  In the same local run the pre-fix code set a ~4KB cookie for eight tenants, which reproduced the
+  Nginx 502 exactly; Nginx's default buffer starts refusing at roughly 3.75KB of cookie. `SESSION_COOKIE_BUDGET_BYTES` (3584) is enforced by
   `tests/lib/server/session-cookie-size.test.ts` against real sealing. **Never add a field whose size
   depends on the user** (lists, free text, upstream payloads) — put it behind a live lookup or in
   MongoDB. A cookie issued before the change sheds its `tenants` on that session's next save

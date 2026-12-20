@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAuthConfigured } from "@/lib/server/env";
-import { MagickApiError } from "@/lib/server/magick-client";
-import { getFreshIdToken, getSession } from "@/lib/server/session";
-import { fetchUserTenants } from "@/lib/server/tenants";
+import { getSession } from "@/lib/server/session";
+import { lookupSessionTenants } from "@/lib/server/tenants";
 import { withLogging } from "@/lib/server/http-log";
 import { log } from "@/lib/server/logger";
 import { setRequestContext } from "@/lib/server/observability/request-context";
@@ -29,30 +28,22 @@ export const POST = withLogging("auth/context", async (req: Request) => {
   }
   setRequestContext({ tenantId, accountId });
 
-  // Refreshed first, and the session read afterwards: refreshing may rewrite
-  // (or destroy) the stored session, and the save below must not write back a
-  // pre-refresh snapshot over the credential it just stored.
-  const idToken = await getFreshIdToken();
-  if (!idToken) {
-    return NextResponse.json({ error: "not_authenticated" }, { status: 401 });
-  }
-
-  let tenants;
-  try {
-    tenants = await fetchUserTenants(idToken);
-  } catch (err) {
-    const status = err instanceof MagickApiError ? err.status : 502;
-    if (status === 401) {
-      (await getSession()).destroy();
-      log().warn({ err, tenantId }, "workspace selection refused upstream — session cleared");
+  // The lookup refreshes the token (re-minting and retrying once on an upstream
+  // 401) BEFORE the session is read below: refreshing may rewrite or destroy the
+  // stored session, and the save below must not write a pre-refresh snapshot
+  // back over the credential it just stored.
+  const lookup = await lookupSessionTenants();
+  if (!lookup.ok) {
+    if (lookup.reason === "unauthenticated") {
       return NextResponse.json({ error: "not_authenticated" }, { status: 401 });
     }
     // Fails CLOSED: a selection we could not check is not one we accept. The
     // picker just loaded this same list, so a failure here is transient and the
     // user's retry is cheap.
-    log().error({ err, tenantId, status }, "workspace selection — could not verify tenant access");
+    log().error({ err: lookup.err, tenantId, status: lookup.status }, "workspace selection — could not verify tenant access");
     return NextResponse.json({ error: "tenant_check_failed" }, { status: 502 });
   }
+  const tenants = lookup.tenants;
   // `null` means upstream sent no tenant list at all — unknown, not "none", so
   // it falls through to magick-master's own per-call membership check. An empty
   // list is a definite answer and denies.

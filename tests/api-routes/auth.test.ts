@@ -13,8 +13,15 @@ vi.mock("@/lib/server/env", () => ({
 // session rather than on a double that agrees with them.
 vi.mock("@/lib/server/session", async () => {
   const actual = await vi.importActual<typeof import("@/lib/server/session")>("@/lib/server/session");
-  return { ...actual, getSession: vi.fn(), getFreshIdToken: vi.fn() };
+  return { ...actual, getSession: vi.fn(), getFreshIdToken: vi.fn(), persistRefreshedCredential: vi.fn() };
 });
+
+// Only the network exchange is stubbed; the permanent/transient error classes
+// stay real.
+vi.mock("@/lib/server/firebase-token", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/server/firebase-token")>()),
+  mintIdToken: vi.fn(),
+}));
 
 // magick-client exports authSession/authMe + MagickApiError. The session route
 // uses authSession; the context route reads the user's tenants live via authMe.
@@ -31,7 +38,8 @@ vi.mock("@/lib/server/magick-client", async () => {
 });
 
 import { isAuthConfigured, isTokenRefreshConfigured } from "@/lib/server/env";
-import { getFreshIdToken, getSession } from "@/lib/server/session";
+import { getFreshIdToken, getSession, persistRefreshedCredential } from "@/lib/server/session";
+import { mintIdToken, TokenRefreshTransientError } from "@/lib/server/firebase-token";
 import { authMe, authSession, MagickApiError } from "@/lib/server/magick-client";
 
 function req(body?: unknown, opts?: { badJson?: boolean }) {
@@ -303,6 +311,64 @@ describe("POST /api/auth/context", () => {
     await expect(res.json()).resolves.toEqual({ error: "tenant_check_failed" });
     expect(session.save).not.toHaveBeenCalled();
     expect(session.destroy).not.toHaveBeenCalled();
+  });
+
+  it("re-mints and retries once when upstream refuses a stale token, then selects", async () => {
+    // getFreshIdToken returns the existing token when Google was briefly
+    // unreachable; that 401 must not be read as a dead session.
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(isTokenRefreshConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("stale-tk");
+    vi.mocked(authMe)
+      .mockRejectedValueOnce(new MagickApiError(401, "expired", "http://test/auth/me"))
+      .mockResolvedValueOnce({ user: { id: "u1" }, tenants: [{ id: "t1" }] } as never);
+    vi.mocked(mintIdToken).mockResolvedValue({ idToken: "fresh-tk", refreshToken: "r2" } as never);
+    const session = fakeSession({ idToken: "stale-tk", refreshToken: "r1" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
+
+    const { POST } = await import("@/app/api/auth/context/route");
+    const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
+
+    expect(res.status).toBe(200);
+    expect(authMe).toHaveBeenLastCalledWith("fresh-tk");
+    expect(persistRefreshedCredential).toHaveBeenCalledWith({ idToken: "fresh-tk", refreshToken: "r2" });
+    expect(session.destroy).not.toHaveBeenCalled();
+    expect(session.tenantId).toBe("t1");
+  });
+
+  it("keeps the session and fails closed when the re-mint fails transiently", async () => {
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(isTokenRefreshConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("stale-tk");
+    vi.mocked(authMe).mockRejectedValue(new MagickApiError(401, "expired", "http://test/auth/me"));
+    vi.mocked(mintIdToken).mockRejectedValue(new TokenRefreshTransientError("google unreachable"));
+    const session = fakeSession({ idToken: "stale-tk", refreshToken: "r1" });
+    vi.mocked(getSession).mockResolvedValue(session as never);
+
+    const { POST } = await import("@/app/api/auth/context/route");
+    const res = await POST(req({ tenantId: "t1", accountId: "a1" }));
+
+    expect(res.status).toBe(502);
+    await expect(res.json()).resolves.toEqual({ error: "tenant_check_failed" });
+    expect(session.destroy).not.toHaveBeenCalled();
+    expect(session.save).not.toHaveBeenCalled();
+  });
+
+  it("checks tenants (refreshing the token) BEFORE reading the session it saves", async () => {
+    // Refreshing may rewrite or destroy the stored session; a snapshot read
+    // earlier would write a pre-refresh credential back over it.
+    vi.mocked(isAuthConfigured).mockReturnValue(true);
+    vi.mocked(getFreshIdToken).mockResolvedValue("tk");
+    vi.mocked(authMe).mockResolvedValue({ user: { id: "u1" }, tenants: [{ id: "t1" }] } as never);
+    vi.mocked(getSession).mockResolvedValue(fakeSession({ idToken: "tk" }) as never);
+
+    const { POST } = await import("@/app/api/auth/context/route");
+    expect((await POST(req({ tenantId: "t1", accountId: "a1" }))).status).toBe(200);
+    const refreshedAt = vi.mocked(getFreshIdToken).mock.invocationCallOrder[0];
+    const lookedUpAt = vi.mocked(authMe).mock.invocationCallOrder[0];
+    const readAt = vi.mocked(getSession).mock.invocationCallOrder[0];
+    expect(refreshedAt).toBeLessThan(lookedUpAt);
+    expect(lookedUpAt).toBeLessThan(readAt);
   });
 
   it("401s and clears the session when upstream refuses the credential", async () => {
