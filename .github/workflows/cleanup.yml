@@ -43,7 +43,175 @@ jobs:
             echo "::error::CLEANUP_URL variable and CRON_SECRET secret must be set for ${{ matrix.environment }}."
             exit 1
           fi
-          curl -fsS -X POST "$CLEANUP_URL" \
-            -H "Authorization: Bearer $CRON_SECRET" \
-            -H "Content-Type: application/json" \
-            -w '\nHTTP %{http_code}\n'
+
+          # curl -f hides the response on HTTP errors, so a CDN/host 429 used to
+          # show up as only "curl: (22)" with no headers. Capture status, headers
+          # and a short body snippet, and retry the transient cases below.
+          MAX_ATTEMPTS=5
+          BODY_SNIPPET_BYTES=500
+          MAX_SLEEP_SECONDS=60
+          CONNECT_TIMEOUT_SECONDS=30
+
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          redact_headers() {
+            # Response headers should not carry the cron secret, but never print
+            # Authorization / cookie values if an edge or proxy echoes them.
+            awk 'BEGIN { IGNORECASE = 1 }
+              /^HTTP\// { gsub(/\r/, ""); print; next }
+              /^[[:space:]]*$/ { next }
+              {
+                name = $0
+                sub(/:.*/, "", name)
+                lname = tolower(name)
+                if (lname == "authorization" || lname == "proxy-authorization" || lname == "cookie" || lname == "set-cookie") {
+                  print name ": [redacted]"
+                } else {
+                  gsub(/\r/, "")
+                  print
+                }
+              }' "$1"
+          }
+
+          header_value() {
+            awk -v n="$1" 'BEGIN { IGNORECASE = 1 }
+              $0 ~ "^" n ":" {
+                sub(/^[^:]+:[[:space:]]*/, "")
+                gsub(/\r/, "")
+                print
+                exit
+              }' "$2"
+          }
+
+          retry_after_seconds() {
+            raw=$(header_value "Retry-After" "$1")
+            raw=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -z "$raw" ]; then
+              echo ""
+              return
+            fi
+            if printf '%s' "$raw" | grep -Eq '^[0-9]+$'; then
+              echo "$raw"
+              return
+            fi
+            target=$(date -u -d "$raw" +%s 2>/dev/null || true)
+            if [ -n "$target" ]; then
+              now=$(date -u +%s)
+              delta=$((target - now))
+              if [ "$delta" -lt 0 ]; then
+                delta=0
+              fi
+              echo "$delta"
+              return
+            fi
+            echo ""
+          }
+
+          backoff_seconds() {
+            attempt_num=$1
+            headers_file=$2
+            retry_after=$(retry_after_seconds "$headers_file")
+            if [ -n "$retry_after" ]; then
+              sleep_for=$retry_after
+              if [ "$sleep_for" -lt 1 ]; then
+                sleep_for=1
+              fi
+            else
+              # 5s, 10s, 20s, 40s when the edge does not send Retry-After.
+              sleep_for=$((5 * (1 << (attempt_num - 1))))
+            fi
+            if [ "$sleep_for" -gt "$MAX_SLEEP_SECONDS" ]; then
+              sleep_for=$MAX_SLEEP_SECONDS
+            fi
+            echo "$sleep_for"
+          }
+
+          is_retryable_curl() {
+            case "$1" in
+              5|6|7|28|35|52|56|92) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          is_retryable_http() {
+            case "$1" in
+              429|502|503|504) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          log_failure() {
+            attempt_num=$1
+            curl_exit=$2
+            http_code=$3
+            headers_file=$4
+            body_file=$5
+            echo "Cleanup request failed (attempt ${attempt_num}/${MAX_ATTEMPTS})"
+            echo "curl exit: ${curl_exit}"
+            echo "HTTP status: ${http_code:-none}"
+            echo "Response headers:"
+            if [ -s "$headers_file" ]; then
+              redact_headers "$headers_file"
+            else
+              echo "(no response headers)"
+            fi
+            echo "Response body (first ${BODY_SNIPPET_BYTES} bytes):"
+            if [ -s "$body_file" ]; then
+              head -c "$BODY_SNIPPET_BYTES" "$body_file"
+              echo
+              body_bytes=$(wc -c < "$body_file" | tr -d ' ')
+              if [ "$body_bytes" -gt "$BODY_SNIPPET_BYTES" ]; then
+                echo "(truncated; ${body_bytes} bytes total)"
+              fi
+            else
+              echo "(empty body)"
+            fi
+          }
+
+          attempt=1
+          while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+            headers="$tmpdir/headers"
+            body="$tmpdir/body"
+            : > "$headers"
+            : > "$body"
+
+            set +e
+            http_code=$(curl -sS -X POST "$CLEANUP_URL" \
+              -H "Authorization: Bearer $CRON_SECRET" \
+              -H "Content-Type: application/json" \
+              --connect-timeout "$CONNECT_TIMEOUT_SECONDS" \
+              -D "$headers" \
+              -o "$body" \
+              -w '%{http_code}')
+            curl_exit=$?
+            set -e
+
+            if [ "$curl_exit" -eq 0 ] && [ "${http_code:-0}" -ge 200 ] && [ "${http_code:-0}" -lt 300 ]; then
+              cat "$body"
+              echo
+              echo "HTTP ${http_code}"
+              exit 0
+            fi
+
+            log_failure "$attempt" "$curl_exit" "$http_code" "$headers" "$body"
+
+            retryable=0
+            if [ "$curl_exit" -ne 0 ]; then
+              if is_retryable_curl "$curl_exit"; then
+                retryable=1
+              fi
+            elif is_retryable_http "$http_code"; then
+              retryable=1
+            fi
+
+            if [ "$retryable" -eq 0 ] || [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
+              echo "::error::Cleanup failed for ${{ matrix.environment }} (HTTP ${http_code:-none}, curl exit ${curl_exit})."
+              exit 1
+            fi
+
+            sleep_for=$(backoff_seconds "$attempt" "$headers")
+            echo "Retrying in ${sleep_for}s..."
+            sleep "$sleep_for"
+            attempt=$((attempt + 1))
+          done
